@@ -2,12 +2,17 @@ using System.Threading.Channels;
 using ArmDeviceAgent;
 using Microsoft.Extensions.Options;
 
+bool isServiceMode = args.Contains("--service", StringComparer.OrdinalIgnoreCase);
+
 var builder = Host.CreateApplicationBuilder(args);
 
-builder.Services.AddWindowsService(options =>
+if (isServiceMode)
 {
-    options.ServiceName = "ArmDeviceMonitorAgent";
-});
+    builder.Services.AddWindowsService(options =>
+    {
+        options.ServiceName = "ArmDeviceMonitorAgent";
+    });
+}
 
 builder.Services.Configure<AgentOptions>(builder.Configuration.GetSection("AgentConfig"));
 
@@ -33,4 +38,15 @@ builder.Services.AddHostedService<PnpMonitorService>();
 builder.Services.AddHostedService<BatchDispatcherWorker>();
 
 var host = builder.Build();
-host.Run();
+
+if (isServiceMode)
+{
+    host.Run();
+}
+else
+{
+    ApplicationConfiguration.Initialize();
+    await host.StartAsync();
+    Application.Run(new MainForm());
+    await host.StopAsync();
+}

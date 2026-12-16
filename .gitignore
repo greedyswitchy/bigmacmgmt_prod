@@ -2,7 +2,6 @@
 obj/
 publish/
 .vs/
-*.user
-*.suo
 *.db
 *.log
+*.zip

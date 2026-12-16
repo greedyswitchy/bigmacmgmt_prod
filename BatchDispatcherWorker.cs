@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -15,7 +15,6 @@ public sealed class BatchDispatcherWorker : BackgroundService
     private readonly ILogger<BatchDispatcherWorker> _logger;
     private readonly string _humanLogPath;
 
-    // История по физическим портам для отлова повторной энумерации (BadUSB / ZeroCD)
     private readonly ConcurrentDictionary<string, (DateTimeOffset SeenAt, string Signature)> _portHistory = new();
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -64,7 +63,6 @@ public sealed class BatchDispatcherWorker : BackgroundService
             }
             catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
             {
-                // Окно батчинга закрылось — склеиваем события
             }
 
             if (buffer.Count > 0)
@@ -74,7 +72,7 @@ public sealed class BatchDispatcherWorker : BackgroundService
 
                 if (batch.Events.Count > 0)
                 {
-                    await WriteHumanReadableLogsAsync(batch, stoppingToken);
+                    await WriteHumanReadableLogsAndUiAsync(batch, stoppingToken);
 
                     string json = JsonSerializer.Serialize(batch, JsonOpts);
                     await _queue.EnqueueAsync(batch.BatchId, json, stoppingToken);
@@ -88,12 +86,10 @@ public sealed class BatchDispatcherWorker : BackgroundService
     {
         var aggregated = new List<AggregatedDeviceEvent>();
 
-        // Отфильтровываем системные корневые контроллеры (ROOT_HUB30)
         var filteredEvents = rawEvents
             .Where(e => !e.Device.ResolvedClasses.Contains("RootHub"))
             .ToList();
 
-        // Склеиваем интерфейсы одного устройства: по ContainerId или по базовому физическому порту + VID:PID
         var groups = filteredEvents.GroupBy(e =>
         {
             string baseLoc = DeviceClassifier.GetBasePhysicalLocation(e.Device.PrimaryLocationPath);
@@ -122,13 +118,11 @@ public sealed class BatchDispatcherWorker : BackgroundService
             var instanceIds = group.Select(x => x.Device.InstanceId).Distinct().ToArray();
             string baseLocation = DeviceClassifier.GetBasePhysicalLocation(first.Device.PrimaryLocationPath);
 
-            // Если у родительского узла есть реальный серийник, берём его вместо сгенерированного на интерфейсе
             var realSerialNode = group.FirstOrDefault(x =>
                 !x.Device.IsPortGeneratedSerial && !string.IsNullOrWhiteSpace(x.Device.Serial));
             string serial = realSerialNode?.Device.Serial ?? first.Device.Serial;
             bool isPortGenSerial = realSerialNode is null && group.All(x => x.Device.IsPortGeneratedSerial);
 
-            // Проверка на повторную энумерацию (смена VID/PID или класса на одном порту за <= 10 сек)
             string currentSig = $"{first.Device.Vid}:{first.Device.Pid}[{string.Join(",", resolvedClasses)}]";
             bool isReenum = false;
             string? prevSig = null;
@@ -183,16 +177,17 @@ public sealed class BatchDispatcherWorker : BackgroundService
         );
     }
 
-    private async Task WriteHumanReadableLogsAsync(EventBatchPayload batch, CancellationToken ct)
+    private async Task WriteHumanReadableLogsAndUiAsync(EventBatchPayload batch, CancellationToken ct)
     {
         var lines = new List<string>(batch.Events.Count);
 
         foreach (var ev in batch.Events)
         {
-            string localTime = ev.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+            string localTime = ev.Timestamp.ToLocalTime().ToString("HH:mm:ss");
+            string fullDateTime = ev.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
 
             string actionLabel = ev.IsReenumeration
-                ? "[!] ТРЕВОГА (смена роли / BadUSB)"
+                ? "[!] ТРЕВОГА (BadUSB / Смена роли)"
                 : ev.Action switch
                 {
                     "DEVICE_CONNECTED" when ev.TriggerSource == "wake_from_sleep" => "[~] ПОСЛЕ СНА",
@@ -204,10 +199,10 @@ public sealed class BatchDispatcherWorker : BackgroundService
 
             string deviceTypeRu = DeviceClassifier.FormatClassesRu(ev.DeviceClasses);
             string serialPart = (!ev.IsPortGeneratedSerial && !string.IsNullOrWhiteSpace(ev.Serial))
-                ? $"SN: {ev.Serial}"
+                ? $"Серийник: {ev.Serial}"
                 : "без серийника";
 
-            string compositePart = ev.IsComposite ? $", составное ({ev.InstanceIds.Length} интерф.)" : "";
+            string compositePart = ev.IsComposite ? $" (составное: {ev.InstanceIds.Length} интерф.)" : "";
             string portPart = DeviceClassifier.FormatShortPort(ev.LocationPath);
 
             string drivePart = "";
@@ -218,28 +213,34 @@ public sealed class BatchDispatcherWorker : BackgroundService
                     string meta = string.Join(" ", new[] { d.FileSystem, d.VolumeLabel }.Where(s => !string.IsNullOrWhiteSpace(s)));
                     return string.IsNullOrEmpty(meta) ? d.DriveLetter : $"{d.DriveLetter} ({meta})";
                 });
-                drivePart = $" | Диск: {string.Join(", ", driveDescriptions)}";
+                drivePart = $"Диск: {string.Join(", ", driveDescriptions)}  |  ";
             }
 
             string reenumPart = ev.IsReenumeration && !string.IsNullOrEmpty(ev.PreviousDeviceSignature)
-                ? $" | Было: {ev.PreviousDeviceSignature}"
+                ? $"  |  Было: {ev.PreviousDeviceSignature}"
                 : "";
 
-            string message =
-                $"{actionLabel}: {deviceTypeRu} [VID:{ev.Vid} PID:{ev.Pid}, {serialPart}{compositePart}]{drivePart} | Порт: {portPart}{reenumPart} | Юзер: {batch.ActiveUser}";
+            string detailsText = $"{drivePart}VID:{ev.Vid} PID:{ev.Pid}, {serialPart}{compositePart}{reenumPart}";
 
-            _logger.LogInformation("{HumanEvent}", message);
-            lines.Add($"[{localTime}] {message}");
+            UiEventBus.PublishRow(new UiDeviceRow(
+                Time: localTime,
+                StatusBadge: actionLabel,
+                DeviceTitle: deviceTypeRu,
+                Details: detailsText,
+                Port: portPart,
+                User: batch.ActiveUser,
+                IsAlert: ev.IsReenumeration,
+                IsConnection: ev.Action == "DEVICE_CONNECTED"
+            ));
+
+            lines.Add($"[{fullDateTime}] {actionLabel}: {deviceTypeRu} [{detailsText}] | Порт: {portPart} | Юзер: {batch.ActiveUser}");
         }
 
         try
         {
             await File.AppendAllLinesAsync(_humanLogPath, lines, Encoding.UTF8, ct);
         }
-        catch
-        {
-            // Не роняем агент, если файл временно заблокирован просмотрщиком
-        }
+        catch { }
     }
 
     private async Task FlushPendingQueueAsync(CancellationToken ct)
@@ -257,21 +258,21 @@ public sealed class BatchDispatcherWorker : BackgroundService
                 if (response.IsSuccessStatusCode)
                 {
                     await _queue.DeleteAsync(item.RowId, ct);
-                    _logger.LogInformation("Батч {BatchId} успешно доставлен на сервер.", item.BatchId);
+                    UiEventBus.PublishBackendStatus("Сервер: на связи (очередь отправлена)", true);
                 }
                 else
                 {
-                    _logger.LogWarning("Сервер вернул HTTP {StatusCode}. Батч {BatchId} оставлен в очереди SQLite.",
-                        (int)response.StatusCode, item.BatchId);
+                    UiEventBus.PublishBackendStatus($"Сервер: ошибка HTTP {(int)response.StatusCode} (копим в SQLite)", false);
                     break;
                 }
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                _logger.LogWarning("Сервер недоступен ({Message}). События сохранены локально в SQLite.",
-                    ex.Message);
+                UiEventBus.PublishBackendStatus("Сервер: офлайн (события сохраняются в SQLite)", false);
+                _logger.LogWarning("Сервер недоступен ({Message}).", ex.Message);
                 break;
             }
         }
     }
 }
+
