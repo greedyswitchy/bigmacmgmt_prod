@@ -1,5 +1,6 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using static ArmDeviceAgent.PnpNative;
 
@@ -8,6 +9,7 @@ namespace ArmDeviceAgent;
 public sealed class PnpMonitorService : BackgroundService
 {
     private readonly Channel<RawPnpEvent> _eventChannel;
+    private readonly FastPathEngine _fastPath;
     private readonly ILogger<PnpMonitorService> _logger;
 
     private readonly ConcurrentDictionary<string, DeviceProperties> _activeDevices =
@@ -21,9 +23,13 @@ public sealed class PnpMonitorService : BackgroundService
     private DateTimeOffset _lastWakeTimestamp = DateTimeOffset.MinValue;
     private bool _usePollingFallback = false;
 
-    public PnpMonitorService(Channel<RawPnpEvent> eventChannel, ILogger<PnpMonitorService> logger)
+    public PnpMonitorService(
+        Channel<RawPnpEvent> eventChannel,
+        FastPathEngine fastPath,
+        ILogger<PnpMonitorService> logger)
     {
         _eventChannel = eventChannel;
+        _fastPath = fastPath;
         _logger = logger;
     }
 
@@ -32,14 +38,12 @@ public sealed class PnpMonitorService : BackgroundService
         RegisterPowerNotifications();
         RegisterPnpNotifications();
 
-        // Первичный скан подключенных устройств при старте
         ScanCurrentDevices(isInitial: true);
 
         try
         {
             if (_usePollingFallback)
             {
-                // Резервный цикл, если агент запущен без прав Администратора
                 while (!stoppingToken.IsCancellationRequested)
                 {
                     await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
@@ -53,7 +57,6 @@ public sealed class PnpMonitorService : BackgroundService
         }
         catch (OperationCanceledException)
         {
-            // Штатная остановка службы
         }
     }
 
@@ -120,6 +123,7 @@ public sealed class PnpMonitorService : BackgroundService
                     continue;
 
                 string instanceId = sb.ToString();
+                if (instanceId.Contains("ROOT_HUB", StringComparison.OrdinalIgnoreCase)) continue;
                 currentSeenIds.Add(instanceId);
 
                 if (!_activeDevices.ContainsKey(instanceId))
@@ -127,6 +131,9 @@ public sealed class PnpMonitorService : BackgroundService
                     var props = ReadDevicePropertiesFromSet(devInfoSet, ref devInfoData, instanceId);
                     if (_activeDevices.TryAdd(instanceId, props))
                     {
+                        var desc = BuildDescriptor(instanceId);
+                        _fastPath.ProcessEvent(desc, isInitial ? PnpAction.InitialInventory : PnpAction.Arrival);
+
                         _eventChannel.Writer.TryWrite(new RawPnpEvent(
                             Timestamp: DateTimeOffset.UtcNow,
                             Action: isInitial ? "INITIAL_INVENTORY" : "DEVICE_CONNECTED",
@@ -143,7 +150,6 @@ public sealed class PnpMonitorService : BackgroundService
             }
             else
             {
-                // Проверяем отключенные устройства в режиме polling
                 foreach (var existingId in _activeDevices.Keys)
                 {
                     if (!currentSeenIds.Contains(existingId))
@@ -180,7 +186,7 @@ public sealed class PnpMonitorService : BackgroundService
 
         string? instanceId = Marshal.PtrToStringUni(IntPtr.Add(eventData, 8));
         if (string.IsNullOrWhiteSpace(instanceId) ||
-            !instanceId.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase))
+            !instanceId.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase) || instanceId.Contains("ROOT_HUB", StringComparison.OrdinalIgnoreCase))
         {
             return 0;
         }
@@ -190,7 +196,10 @@ public sealed class PnpMonitorService : BackgroundService
         {
             _ = Task.Run(async () =>
             {
-                await Task.Delay(150);
+                await Task.Delay(40);
+                // Защита от гонки: если устройство уже выдернули — не добавляем фантом
+                if (!PnpController.IsDevicePresent(instanceId))
+                    return;
                 HandleDeviceArrival(instanceId);
             });
         }
@@ -213,6 +222,9 @@ public sealed class PnpMonitorService : BackgroundService
 
         if (_activeDevices.TryAdd(instanceId, props))
         {
+            var desc = BuildDescriptor(instanceId);
+            _fastPath.ProcessEvent(desc, PnpAction.Arrival);
+
             string trigger = (DateTimeOffset.UtcNow - _lastWakeTimestamp) < TimeSpan.FromSeconds(5)
                 ? "wake_from_sleep"
                 : "hotplug";
@@ -230,6 +242,9 @@ public sealed class PnpMonitorService : BackgroundService
     {
         if (_activeDevices.TryRemove(instanceId, out var cachedProps))
         {
+            var desc = BuildDescriptor(instanceId);
+            _fastPath.ProcessEvent(desc, PnpAction.Removal);
+
             _eventChannel.Writer.TryWrite(new RawPnpEvent(
                 Timestamp: DateTimeOffset.UtcNow,
                 Action: "DEVICE_DISCONNECTED",
@@ -237,6 +252,67 @@ public sealed class PnpMonitorService : BackgroundService
                 Device: cachedProps
             ));
         }
+    }
+
+    private static DeviceDescriptor BuildDescriptor(string instanceId)
+    {
+        PnpController.TryReadDeviceProperties(
+            instanceId,
+            out string friendlyName,
+            out string busDesc,
+            out string manufacturer,
+            out string classGuid,
+            out string containerId,
+            out string locationPath,
+            out string[] compatIds);
+
+        var vidMatch = Regex.Match(instanceId, @"VID_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+        var pidMatch = Regex.Match(instanceId, @"PID_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase);
+        string vid = vidMatch.Success ? vidMatch.Groups[1].Value.ToUpperInvariant() : "0000";
+        string pid = pidMatch.Success ? pidMatch.Groups[1].Value.ToUpperInvariant() : "0000";
+
+        string[] parts = instanceId.Split('\\');
+        string serial = parts.Length >= 3 ? parts[2] : string.Empty;
+        bool hasHwSerial = !string.IsNullOrWhiteSpace(serial) && !serial.Contains('&');
+
+        var classes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in compatIds)
+        {
+            string u = id.ToUpperInvariant();
+            if (u.Contains("CLASS_03") || u.Contains("HID")) classes.Add("HID");
+            else if (u.Contains("CLASS_08")) classes.Add("MassStorage");
+            else if (u.Contains("CLASS_02") || u.Contains("CLASS_E0") || u.Contains("RNDIS")) classes.Add("Network");
+            else if (u.Contains("CLASS_01")) classes.Add("Audio");
+            else if (u.Contains("CLASS_09")) classes.Add("Hub");
+            else if (u.Contains("CLASS_0E")) classes.Add("Video");
+        }
+
+        string[] classArr = classes.OrderBy(c => c).ToArray();
+        string classSig = classArr.Length > 0 ? string.Join("+", classArr) : "OTHER";
+        bool isComposite = compatIds.Any(c => c.Contains("COMPOSITE", StringComparison.OrdinalIgnoreCase)) || classArr.Length > 1;
+        string identityKey = DeviceDescriptor.BuildIdentityKey(vid, pid, serial, hasHwSerial, locationPath, classSig);
+
+        return new DeviceDescriptor
+        {
+            InstanceId = instanceId,
+            Vid = vid,
+            Pid = pid,
+            SerialNumber = serial,
+            HasHardwareSerial = hasHwSerial,
+            ContainerId = containerId,
+            LocationPath = locationPath,
+            FriendlyName = friendlyName,
+            BusReportedDescription = busDesc,
+            Manufacturer = manufacturer,
+            ClassGuid = classGuid,
+            CompatibleIds = compatIds,
+            UsbClasses = classArr,
+            IsComposite = isComposite,
+            InterfaceCount = Math.Max(1, classArr.Length),
+            ClassSignature = classSig,
+            IdentityKey = identityKey,
+            SeenAtUtc = DateTimeOffset.UtcNow
+        };
     }
 
     private static DeviceProperties? QuerySingleDeviceProperties(string instanceId)
@@ -282,3 +358,4 @@ public sealed class PnpMonitorService : BackgroundService
         base.Dispose();
     }
 }
+

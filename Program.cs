@@ -1,4 +1,4 @@
-using System.Threading.Channels;
+﻿using System.Threading.Channels;
 using ArmDeviceAgent;
 using Microsoft.Extensions.Options;
 
@@ -22,6 +22,9 @@ builder.Services.AddSingleton(_ => Channel.CreateUnbounded<RawPnpEvent>(new Unbo
     SingleWriter = false
 }));
 
+builder.Services.AddSingleton<PolicyEngine>();
+builder.Services.AddSingleton<FastPathEngine>();
+builder.Services.AddSingleton<AgentIpcServer>();
 builder.Services.AddSingleton<SqliteBatchQueue>();
 
 builder.Services.AddHttpClient("BackendClient", (sp, client) =>
@@ -41,7 +44,16 @@ var host = builder.Build();
 
 if (isServiceMode)
 {
-    host.Run();
+    var ipcServer = host.Services.GetRequiredService<AgentIpcServer>();
+    ipcServer.Start();
+    try
+    {
+        host.Run();
+    }
+    finally
+    {
+        await ipcServer.DisposeAsync();
+    }
 }
 else
 {
