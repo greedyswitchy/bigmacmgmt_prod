@@ -4,6 +4,24 @@ using Microsoft.Extensions.Options;
 
 bool isServiceMode = args.Contains("--service", StringComparer.OrdinalIgnoreCase);
 
+Mutex? singleInstanceMutex = null;
+EventWaitHandle? showGuiEvent = null;
+
+if (!isServiceMode)
+{
+    singleInstanceMutex = new Mutex(true, @"Local\ArmDeviceAgent.SingleInstance.v1", out bool isFirstInstance);
+    showGuiEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\ArmDeviceAgent.ShowGui.v1");
+
+    if (!isFirstInstance)
+    {
+        // Уже есть запущенный GUI — просто просим его всплыть и выходим
+        showGuiEvent.Set();
+        showGuiEvent.Dispose();
+        singleInstanceMutex.Dispose();
+        return;
+    }
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 if (isServiceMode)
@@ -59,6 +77,43 @@ else
 {
     ApplicationConfiguration.Initialize();
     await host.StartAsync();
-    Application.Run(new MainForm());
-    await host.StopAsync();
+
+    var form = new MainForm();
+    using var wakeCts = new CancellationTokenSource();
+
+    // Фоново слушаем сигнал от повторного запуска exe и поднимаем уже открытое окно
+    _ = Task.Run(() =>
+    {
+        var handles = new[] { showGuiEvent!.SafeWaitHandle, wakeCts.Token.WaitHandle.SafeWaitHandle };
+        while (!wakeCts.IsCancellationRequested)
+        {
+            if (showGuiEvent.WaitOne(300))
+            {
+                if (!form.IsDisposed && form.IsHandleCreated)
+                {
+                    form.BeginInvoke(() =>
+                    {
+                        form.Show();
+                        form.WindowState = FormWindowState.Normal;
+                        form.TopMost = true;
+                        form.Activate();
+                        form.TopMost = false;
+                    });
+                }
+            }
+        }
+    });
+
+    try
+    {
+        Application.Run(form);
+    }
+    finally
+    {
+        wakeCts.Cancel();
+        await host.StopAsync();
+        showGuiEvent?.Dispose();
+        singleInstanceMutex?.ReleaseMutex();
+        singleInstanceMutex?.Dispose();
+    }
 }
